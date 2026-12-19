@@ -78,11 +78,13 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
 
 ## Releasing
 
+Releases are published automatically. In a PR, set `<Version>` in `src/AFVReplay/AFVReplay.csproj` and add a `## v<version>` section to `CHANGELOG.md`. When it's merged into `main`, the [Release workflow](.github/workflows/release.yml) builds and tests it against vatSys from the official installer. It then publishes **Say Again v\<version>**, tagged `v<version>`, with `Say-Again-v<version>.zip` attached and that CHANGELOG section as the notes. The release is marked latest and isn't a pre-release, since the launcher reads the latest release. Merges that don't change the version release nothing. On a PR, the workflow does the same build, test and packaging as a dry run, so problems show up before the merge.
+
+The DLL's file version is what the launcher compares to decide an update is available. To build the zip by hand:
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\release.ps1   # artifacts\Say-Again-v<version>.zip
 ```
-
-Set `<Version>` in `src/AFVReplay/AFVReplay.csproj`, add a CHANGELOG entry, then attach the zip to a GitHub release tagged `v<version>` (not a pre-release: the launcher reads the latest release). The DLL's file version is what the launcher compares to decide an update is available.
 
 ## Tests
 

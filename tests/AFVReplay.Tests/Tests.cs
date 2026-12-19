@@ -84,6 +84,7 @@ namespace AFVReplay.Tests
             Run(nameof(QuietLineSpeechOnBusyFrequencyKept), QuietLineSpeechOnBusyFrequencyKept);
             Run(nameof(SilentLineCallsLogged), SilentLineCallsLogged);
             Run(nameof(EndToEnd_RealVatSysMicInputs), EndToEnd_RealVatSysMicInputs);
+            Run(nameof(TxHum_InRealVatSysMicMix), TxHum_InRealVatSysMicMix);
             Run(nameof(MediaPausesWhileRadioBusy), MediaPausesWhileRadioBusy);
             Run(nameof(DuckTests.DiscordDucksWhileRadioBusy), DuckTests.DiscordDucksWhileRadioBusy);
             Run(nameof(DuckTests.DiscordStatusShown), DuckTests.DiscordStatusShown);
@@ -1099,6 +1100,68 @@ namespace AFVReplay.Tests
             var now = DateTime.UtcNow;
             var ownClip = FreqClip("SY_TWR", now, 2, own: true);
             Assert(ownClip.CallsignText == "You", "own clips show as You, got " + ownClip.CallsignText);
+        }
+
+        /// <summary>
+        /// The Tx Hum goes through vatSys's real AFV mic mixer: in as soon as the mic is hooked (always on), the
+        /// six mains harmonics at their set levels and nothing in between, click-free, voice passes unchanged,
+        /// and gone again on unhook.
+        /// </summary>
+        private static void TxHum_InRealVatSysMicMix()
+        {
+            Assert(VatSysBridge.ValidateMicMixer() == null, "mic mixer members missing: " + VatSysBridge.ValidateMicMixer());
+            var mic = VatSysBridge.CreateInputMix();
+            var sent = new List<short>();
+            var sub = VatSysBridge.SubscribeInput(mic, (b, o, l) => { lock (sent) for (int i = 0; i < l; i += 2) sent.Add(BitConverter.ToInt16(b, o + i)); });
+            var ownTx = new OwnTxRecorder(_ => { }, () => false, () => (0u, "X"));
+            var coordRec = new CoordRecorder(_ => { }, null);
+            using (var hook = new MicHook(() => mic, () => null, ownTx, coordRec, () => "X", _ => false))
+            {
+                // 2 s of mic audio in 20 ms chunks (48 kHz 16-bit mono), as vatSys's capture delivers it.
+                float[] Send(Func<int, double> voice)
+                {
+                    lock (sent) sent.Clear();
+                    var chunk = new byte[960 * 2];
+                    for (int n = 0, t = 0; n < 100; n++)
+                    {
+                        for (int i = 0; i < 960; i++, t++)
+                        {
+                            short v = (short)Math.Round(voice(t) * 32767);
+                            chunk[2 * i] = (byte)v; chunk[2 * i + 1] = (byte)(v >> 8);
+                        }
+                        VatSysBridge.FeedMainInput(mic, chunk);
+                    }
+                    lock (sent) return sent.Select(x => x / 32768f).ToArray();
+                }
+                double Tone(float[] x, double hz)   // RMS of one frequency
+                {
+                    double re = 0, im = 0;
+                    for (int i = 0; i < x.Length; i++) { double w = 2 * Math.PI * hz * i / 48000; re += x[i] * Math.Cos(w); im += x[i] * Math.Sin(w); }
+                    return Math.Sqrt(2) * Math.Sqrt(re * re + im * im) / x.Length;
+                }
+                double Db(double r) => 20 * Math.Log10(Math.Max(r, 1e-9));
+
+                Assert(Rms(Send(_ => 0)) < 1e-4, "silent before the mic is hooked");
+                hook.Tick();
+                Assert(hook.HumActive, "hum should be in the mic mix once hooked");
+                var hummed = Send(_ => 0);
+                double total = Db(Rms(hummed));
+                Console.WriteLine("     hum total " + total.ToString("0.0") + " dBFS; " + string.Join(", ", TxHum.Partials.Select(p => p.hz + " Hz " + Db(Tone(hummed, p.hz)).ToString("0.0"))));
+                Assert(hummed.Length > 90000 && Math.Abs(total - -56.4) < 0.5, "hum level " + total);
+                foreach (var p in TxHum.Partials)
+                    Assert(Math.Abs(Db(Tone(hummed, p.hz)) - p.rmsDb) < 0.5, $"{p.hz} Hz level {Db(Tone(hummed, p.hz)):0.0} expected {p.rmsDb}");
+                Assert(Db(Tone(hummed, 200)) < -80 && Db(Tone(hummed, 350)) < -80, "only the set harmonics");
+                double maxStep = 0; for (int i = 1; i < hummed.Length; i++) maxStep = Math.Max(maxStep, Math.Abs(hummed[i] - hummed[i - 1]));
+                Assert(maxStep < 0.002, "hum should be click-free, max step " + maxStep);
+
+                var voiced = Send(t => 0.2 * Math.Sin(2 * Math.PI * 1000 * t / 48000));
+                Assert(Math.Abs(Db(Tone(voiced, 1000)) - Db(0.2 / Math.Sqrt(2))) < 0.3, "voice should pass unchanged");
+                Assert(Math.Abs(Db(Tone(voiced, 250)) - TxHum.Partials.First(p => p.hz == 250).rmsDb) < 0.5, "hum under the voice");
+
+                hook.Unhook();
+                Assert(!hook.HumActive && Rms(Send(_ => 0)) < 1e-4, "unhook removes the hum");
+            }
+            VatSysBridge.UnsubscribeInput(mic, sub);
         }
 
         /// <summary>

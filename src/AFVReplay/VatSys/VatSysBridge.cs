@@ -91,6 +91,36 @@ namespace AFVReplay.VatSys
             return missing.Count == 0 ? null : string.Join(", ", missing);
         }
 
+        // Adding a source to vatSys's mic mixer (for the Tx Hum). Optional: if missing, only the hum is off.
+        private static readonly MethodInfo InputMixAdd = InputMixType?.GetMethod("AddMixerInput", Inst, null, new[] { typeof(NAudio.Wave.ISampleProvider) }, null);
+        private static readonly MethodInfo InputMixRemove = InputMixType?.GetMethod("RemoveMixerInput", Inst, null, new[] { typeof(NAudio.Wave.ISampleProvider) }, null);
+        private static readonly PropertyInfo InputMixFormat = InputMixType?.GetProperty("WaveFormat", Inst);
+
+        /// <summary>Returns null when a source can be mixed into your mic with this vatSys, otherwise what is missing.</summary>
+        public static string ValidateMicMixer()
+        {
+            var missing = new List<string>();
+            if (InputMixAdd == null) missing.Add("InputMix.AddMixerInput");
+            if (InputMixRemove == null) missing.Add("InputMix.RemoveMixerInput");
+            if (InputMixFormat == null || InputMixFormat.PropertyType != typeof(NAudio.Wave.WaveFormat)) missing.Add("InputMix.WaveFormat");
+            return missing.Count == 0 ? null : string.Join(", ", missing);
+        }
+
+        /// <summary>The mic mix's sample rate and channel count (its mixer runs in float at this rate).</summary>
+        public static NAudio.Wave.WaveFormat GetInputMixFormat(object inputMix) => (NAudio.Wave.WaveFormat)InputMixFormat.GetValue(inputMix);
+
+        /// <summary>Mixes a source into everything vatSys sends from this mic. Its format must be float at the mix's rate.</summary>
+        public static void AddInputMixSource(object inputMix, NAudio.Wave.ISampleProvider source) => InputMixAdd.Invoke(inputMix, new object[] { source });
+
+        public static void RemoveInputMixSource(object inputMix, NAudio.Wave.ISampleProvider source) => InputMixRemove.Invoke(inputMix, new object[] { source });
+
+        /// <summary>For tests: feeds raw mic audio into an InputMix as its main input would, so it runs its real mixer.</summary>
+        internal static void FeedMainInput(object inputMix, byte[] audio)
+        {
+            var m = InputMixType.GetMethod("MainInput_AudioAvailable", Inst);
+            m.Invoke(inputMix, new object[] { null, Activator.CreateInstance(InputArgsType, audio, 0, audio.Length) });
+        }
+
         /// <summary>vatSys's AFV mic mix (16-bit mono 48 kHz), or null before AFV starts.</summary>
         public static object GetAfvInputMix()
         {

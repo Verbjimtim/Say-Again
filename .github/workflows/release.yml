@@ -1,0 +1,147 @@
+name: Release
+
+# Publishes a release whenever the version on main (<Version> in src/AFVReplay/AFVReplay.csproj) hasn't been
+# released yet: bump the version in a PR, add its "## v<version>" section to CHANGELOG.md, merge, and
+# v<version> is built, tested and released as "Say Again v<version>" with Say-Again-v<version>.zip.
+# A version that already has a tag is left alone, so merges that don't change the version release nothing.
+#
+# On pull requests it does everything except release (a dry run), so a broken build or a missing
+# CHANGELOG section shows up before the merge.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# One release at a time, never cancelled part way.
+concurrency:
+  group: release-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the tags, to tell whether this version is released
+
+      - name: Read the version
+        id: version
+        run: |
+          [xml]$project = Get-Content src/AFVReplay/AFVReplay.csproj -Raw
+          $version = @($project.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ })[0]
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "<Version> '$version' isn't a version like 0.2.5." }
+
+          $tag = "v$version"
+          git rev-parse -q --verify "refs/tags/$tag" | Out-Null
+          $tagged = $LASTEXITCODE -eq 0
+          $global:LASTEXITCODE = 0
+
+          $isPr = '${{ github.event_name }}' -eq 'pull_request'
+          $release = -not $tagged -and -not $isPr
+          if ($isPr) { "Pull request: building $tag as a dry run, nothing is released." }
+          elseif ($tagged) { "$tag is already released, so there's nothing to release." }
+          else { "Releasing $tag." }
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "release=$($release.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "build=$((-not $tagged -or $isPr).ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "tagged=$($tagged.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+
+      # The release notes are the version's section of CHANGELOG.md, as for earlier releases.
+      - name: Read the release notes
+        if: steps.version.outputs.build == 'true'
+        run: |
+          $heading = '## ${{ steps.version.outputs.tag }}'
+          $lines = Get-Content CHANGELOG.md -Encoding utf8
+          $start = [Array]::FindIndex($lines, [Predicate[string]] { param($l) $l.Trim() -eq $heading })
+          if ($start -lt 0) {
+            $msg = "CHANGELOG.md has no '$heading' section."
+            # Earlier versions were released before this check: only the version being released must have one.
+            if ('${{ steps.version.outputs.tagged }}' -eq 'true') { "::warning::$msg"; exit 0 }
+            throw $msg
+          }
+          $notes = foreach ($l in $lines[($start + 1)..($lines.Length - 1)]) { if ($l -match '^## ') { break }; $l }
+          $text = ($notes -join "`n").Trim()
+          if (-not $text) { throw "The '$heading' section of CHANGELOG.md is empty." }
+          $file = Join-Path $env:RUNNER_TEMP 'notes.md'
+          [IO.File]::WriteAllText($file, $text + "`n", (New-Object Text.UTF8Encoding($false)))
+          "NOTES=$file" >> $env:GITHUB_ENV
+          "Release notes:"; $text
+
+      # vatSys's own libraries are only referenced, never shipped (the plugin uses the ones vatSys has
+      # loaded). They're extracted (not installed) from the official installer.
+      - name: Get vatSys to build against
+        if: steps.version.outputs.build == 'true'
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'vatSysSetup.zip'
+          $setup = Join-Path $env:RUNNER_TEMP 'vatSysSetup'
+          $target = Join-Path $env:RUNNER_TEMP 'vatSys'
+
+          Invoke-WebRequest 'https://vatsys.sawbe.com/downloads/vatSysSetup.zip' -OutFile $zip
+          Expand-Archive $zip -DestinationPath $setup
+
+          $msi = Get-ChildItem $setup -Recurse -Filter *.msi | Select-Object -First 1
+          if (-not $msi) { throw 'The vatSys installer has no .msi in it.' }
+
+          $extract = Start-Process msiexec.exe -ArgumentList '/a', "`"$($msi.FullName)`"", '/qn', "TARGETDIR=`"$target`"" -Wait -PassThru
+          if ($extract.ExitCode -ne 0) { throw "Extracting the vatSys installer failed ($($extract.ExitCode))." }
+
+          $exe = Get-ChildItem $target -Recurse -Filter vatSys.exe | Select-Object -First 1
+          if (-not $exe) { throw 'vatSys.exe wasn''t found in the vatSys installer.' }
+          $bin = $exe.DirectoryName
+          $needed = 'GeoVR.Client.dll', 'GeoVR.Shared.dll', 'NAudio.Core.dll', 'Concentus.dll', 'MumbleSharp.dll',
+                    'SharpDX.dll', 'SharpDX.DirectInput.dll', 'Newtonsoft.Json.dll', 'VATSYSControls.dll'
+          $missing = $needed | Where-Object { -not (Test-Path (Join-Path $bin $_)) }
+          if ($missing) { throw "Missing from the vatSys installer: $($missing -join ', ')" }
+
+          "vatSys $($exe.VersionInfo.FileVersion) in $bin"
+          "VATSYS_BIN=$bin" >> $env:GITHUB_ENV
+
+      - name: Test
+        if: steps.version.outputs.build == 'true'
+        run: |
+          dotnet build tests/AFVReplay.Tests -c Release "-p:VatSysBin=$env:VATSYS_BIN"
+          if ($LASTEXITCODE -ne 0) { throw 'The test build failed.' }
+          & tests/AFVReplay.Tests/bin/Release/net472/AFVReplay.Tests.exe $env:VATSYS_BIN
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
+
+      # The same zip as earlier releases (release.ps1): AFVReplay.dll and LICENSE.txt at its root.
+      - name: Package
+        if: steps.version.outputs.build == 'true'
+        run: |
+          ./release.ps1 -VatSysBin $env:VATSYS_BIN
+          $zip = "artifacts/Say-Again-${{ steps.version.outputs.tag }}.zip"
+          if (-not (Test-Path $zip)) { throw "$zip wasn't made: is the DLL's version ${{ steps.version.outputs.version }}?" }
+          $built = (Get-Item src/AFVReplay/bin/Release/net472/AFVReplay.dll).VersionInfo.FileVersion
+          if ($built -ne '${{ steps.version.outputs.version }}.0') { throw "The built DLL is version $built." }
+          "ZIP=$((Resolve-Path $zip).Path)" >> $env:GITHUB_ENV
+
+      - name: Keep the zip
+        if: steps.version.outputs.build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Say-Again-${{ steps.version.outputs.tag }}
+          path: ${{ env.ZIP }}
+
+      # Not a pre-release, and marked latest: the vatSys Launcher reads the latest release.
+      - name: Release
+        if: steps.version.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create '${{ steps.version.outputs.tag }}' $env:ZIP `
+            --title 'Say Again ${{ steps.version.outputs.tag }}' `
+            --notes-file $env:NOTES `
+            --target $env:GITHUB_SHA `
+            --latest
+          if ($LASTEXITCODE -ne 0) { throw 'Creating the release failed.' }

@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.5
+
+- New: **Tx Hum**. Your own frequency transmissions now carry a faint 50 Hz mains hum, as heard on real Australian ATC frequencies, so pilots and other controllers hear it under your voice. It's taken from the background of a real Airservices voice recording: 50 Hz with its harmonics at 100, 150, 250, 450 and 500 Hz, in the recorded balance, at -56.4 dBFS in all, roughly 38 dB under normal speech. It's always on, with no settings.
+  - It goes into vatSys's AFV mic, so it's only sent while PTT is held, never on hotlines/coldlines, and it's in your own transmissions when you replay them.
+  - If a vatSys update changes vatSys's mic mixer, only the hum switches off; everything else keeps working.
+- Fixed: **Duck Discord** sometimes left Discord stuck at the lowered volume, or creeping lower each time until it was near 0. Discord closes and reopens its audio (a call starts or ends, its audio process restarts), and Windows starts the new audio at the level the old one was left at. Say Again now remembers Discord's volume per app and playback device rather than per stream, so reopened audio isn't lowered again on top and is always put back. Audio that's closed at the moment of putting back is put back when it reopens. If you move Discord's slider yourself, your level is kept.
+
 ## v0.2.4
 
 - Fixed: **Duck Discord** never lowered Discord inside vatSys. Windows gives every part of a program the same audio device list, and vatSys's own audio had already claimed it, so Say Again's every look for Discord failed (it only ever worked in testing outside vatSys). Say Again now keeps its own handle on each Windows audio object, so it finds Discord and never touches vatSys's audio.

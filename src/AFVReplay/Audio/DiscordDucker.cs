@@ -189,73 +189,150 @@ namespace AFVReplay.Audio
         }
     }
 
+    /// <summary>One of an app's audio sessions (a slider's worth of it in the Windows volume mixer).</summary>
+    internal interface IAppSession : IDisposable
+    {
+        /// <summary>
+        /// The app and playback device, the same for every stream the app opens there. Windows remembers the
+        /// volume by this, so a stream the app reopens starts at whatever level the last one was left at.
+        /// </summary>
+        string Key { get; }
+
+        bool TryGetVolume(out float level);
+
+        bool SetVolume(float level);
+    }
+
     /// <summary>
     /// Discord's volume in the Windows volume mixer: every audio session of Discord (stable, PTB, Canary) or a third-party client (Vesktop, Legcord, WebCord) on
     /// every playback device. Uses Windows' Core Audio directly and releases every Windows audio object as soon
     /// as it's done with it (NAudio's wrappers left them for the garbage collector, which piled up hundreds of
-    /// open audio objects at a time). Only Discord's own volume controls are held, and only while ducked.
+    /// open audio objects at a time). Nothing is held between calls.
+    /// <para>
+    /// The level to come back to is kept per app and device (<see cref="IAppSession.Key"/>), not per stream.
+    /// Discord closes and reopens its audio (its audio process restarts, a call starts or ends), and Windows
+    /// starts the new stream at the lowered level. Kept per stream, the new one was either never put back, or
+    /// was taken as "the level before" and lowered again on top (20% of 20%...), which left Discord stuck near 0.
+    /// </para>
     /// </summary>
     internal sealed class WindowsAppVolume : IAppVolume
     {
         /// <summary>The Discord app (stable, PTB, Canary, Development) and third-party clients (Vesktop, Legcord / ArmCord, WebCord).</summary>
         private static readonly string[] DiscordNames =
             { "Discord", "DiscordPTB", "DiscordCanary", "DiscordDevelopment", "Vesktop", "Legcord", "ArmCord", "WebCord" };
+
+        /// <summary>How close a level must be to the one Say Again set to count as still Say Again's.</summary>
+        private const float Same = 0.002f;
+
+        private sealed class Lowered
+        {
+            public float Original; // the level to come back to
+            public float SetTo;    // the level Say Again left it at
+        }
+
         private readonly string[] names;
+        private readonly Func<List<IAppSession>> source;
+
+        /// <summary>
+        /// By <see cref="IAppSession.Key"/>: what each app/device was lowered from and to. While not ducked, what's
+        /// left here is audio that wasn't there to put back: it is put back when it reappears still at the lowered level.
+        /// </summary>
+        private readonly Dictionary<string, Lowered> lowered = new Dictionary<string, Lowered>();
+        private bool ducking;
+
+        /// <summary>Which process ids are Discord, so each process is looked up once.</summary>
+        private readonly Dictionary<uint, bool> isDiscord = new Dictionary<uint, bool>();
 
         /// <param name="processNames">For tests: the apps to lower instead of Discord.</param>
-        public WindowsAppVolume(params string[] processNames) => names = processNames.Length > 0 ? processNames : DiscordNames;
+        public WindowsAppVolume(params string[] processNames)
+        {
+            names = processNames.Length > 0 ? processNames : DiscordNames;
+            source = DiscordSessions;
+        }
+
+        /// <summary>For tests: sessions from somewhere other than Windows.</summary>
+        internal WindowsAppVolume(Func<List<IAppSession>> sessions)
+        {
+            names = DiscordNames;
+            source = sessions;
+        }
+
+        /// <summary>For the leak check and tests: Discord apps/devices lowered right now.</summary>
+        internal int Held => ducking ? lowered.Count : 0;
+
+        /// <summary>For tests: Discord audio lowered but not yet put back while not ducked.</summary>
+        internal int Pending => ducking ? 0 : lowered.Count;
 
         /// <summary>For tests: the volume of each matching session right now, read afresh.</summary>
         internal List<float> ReadVolumes()
         {
             var v = new List<float>();
-            foreach (var (_, control) in DiscordSessions())
+            var sessions = source();
+            try
             {
-                if (control.GetMasterVolume(out float level) == 0) v.Add(level);
-                Release(control);
+                foreach (var s in sessions)
+                    if (s.TryGetVolume(out float level)) v.Add(level);
             }
+            finally { DisposeAll(sessions); }
             return v;
         }
-
-        /// <summary>Discord sessions lowered, by session instance id: the volume control and the volume before.</summary>
-        private readonly Dictionary<string, (CoreAudio.ISimpleAudioVolume control, float original)> held =
-            new Dictionary<string, (CoreAudio.ISimpleAudioVolume, float)>();
-
-        /// <summary>Which process ids are Discord, so each process is looked up once.</summary>
-        private readonly Dictionary<uint, bool> isDiscord = new Dictionary<uint, bool>();
-
-        /// <summary>For the leak check: Discord volume controls held right now.</summary>
-        internal int Held => held.Count;
 
         public int Duck(float level)
         {
             level = Math.Max(0f, Math.Min(1f, level));
-            foreach (var (id, control) in DiscordSessions())
+            var sessions = source();
+            try
             {
-                if (held.ContainsKey(id))
+                // First every app/device's level to come back to, from its first session seen, then lower them all.
+                var decided = new HashSet<string>();
+                foreach (var s in sessions)
                 {
-                    Release(control); // already holding this session's control
+                    if (decided.Contains(s.Key) || !s.TryGetVolume(out float now)) continue;
+                    decided.Add(s.Key);
+                    if (!lowered.TryGetValue(s.Key, out var l))
+                        lowered[s.Key] = new Lowered { Original = now, SetTo = now };
+                    else if (Math.Abs(now - l.SetTo) > Same)
+                        l.Original = now; // moved since Say Again lowered it: that's the level to come back to now
+                    // else: still (or again, for a reopened stream) at Say Again's level: the original stands
                 }
-                else
+                int n = 0;
+                foreach (var s in sessions)
                 {
-                    if (control.GetMasterVolume(out float original) != 0) { Release(control); continue; }
-                    held[id] = (control, original);
+                    if (!decided.Contains(s.Key)) continue;
+                    var l = lowered[s.Key];
+                    float target = l.Original * level;
+                    if (s.SetVolume(target)) n++;
+                    else Diag.Warn("Duck Discord: volume change refused");
+                    l.SetTo = target;
                 }
+                ducking = true;
+                return n;
             }
-            foreach (var h in held.Values)
-            {
-                var ctx = Guid.Empty;
-                int hr = h.control.SetMasterVolume(h.original * level, ref ctx);
-                if (hr != 0) Diag.Warn($"Duck Discord: volume change refused (0x{hr:X8})");
-            }
-            return held.Count;
+            finally { DisposeAll(sessions); }
+        }
+
+        public void Restore()
+        {
+            ducking = false;
+            isDiscord.Clear(); // process ids get reused
+            if (lowered.Count == 0) return;
+            PutBack(source());
+            if (lowered.Count > 0)
+                Diag.Info($"Duck Discord: {lowered.Count} Discord audio not open to put back; will put it back when it reopens");
         }
 
         public DiscordState Probe()
         {
-            var sessions = DiscordSessions();
-            foreach (var (_, control) in sessions) Release(control);
-            if (sessions.Count > 0) return DiscordState.Ready;
+            var sessions = source();
+            int count = sessions.Count;
+            if (!ducking && lowered.Count > 0)
+            {
+                int before = lowered.Count;
+                PutBack(sessions); // disposes them
+                if (lowered.Count < before) Diag.Info("Duck Discord: put back Discord audio that reopened after the duck");
+            }
+            else DisposeAll(sessions);
+            if (count > 0) return DiscordState.Ready;
             foreach (var n in names)
             {
                 var running = Process.GetProcessesByName(n);
@@ -266,22 +343,68 @@ namespace AFVReplay.Audio
             return DiscordState.NotRunning;
         }
 
-        public void Restore()
+        /// <summary>
+        /// Puts each lowered app/device found back to its level from before, and forgets it. One that has been
+        /// moved since is left where it is. One not found stays remembered for later.
+        /// </summary>
+        private void PutBack(List<IAppSession> sessions)
         {
-            foreach (var h in held.Values)
+            try
             {
-                var ctx = Guid.Empty;
-                try { h.control.SetMasterVolume(h.original, ref ctx); } catch { }
-                Release(h.control);
+                var done = new HashSet<string>();
+                foreach (var s in sessions)
+                {
+                    if (!lowered.TryGetValue(s.Key, out var l) || !s.TryGetVolume(out float now)) continue;
+                    if (Math.Abs(now - l.SetTo) > Same) { done.Add(s.Key); continue; } // moved by someone else since
+                    if (s.SetVolume(l.Original)) done.Add(s.Key);
+                }
+                foreach (var k in done) lowered.Remove(k);
             }
-            held.Clear();
-            isDiscord.Clear(); // process ids get reused
+            finally { DisposeAll(sessions); }
+        }
+
+        private static void DisposeAll(List<IAppSession> sessions)
+        {
+            foreach (var s in sessions) s.Dispose();
+        }
+
+        private sealed class CoreAudioSession : IAppSession
+        {
+            private CoreAudio.ISimpleAudioVolume control;
+
+            public CoreAudioSession(string key, CoreAudio.ISimpleAudioVolume control)
+            {
+                Key = key;
+                this.control = control;
+            }
+
+            public string Key { get; }
+
+            public bool TryGetVolume(out float level)
+            {
+                level = 0;
+                return control != null && control.GetMasterVolume(out level) == 0;
+            }
+
+            public bool SetVolume(float level)
+            {
+                if (control == null) return false;
+                var ctx = Guid.Empty;
+                try { return control.SetMasterVolume(level, ref ctx) == 0; }
+                catch { return false; }
+            }
+
+            public void Dispose()
+            {
+                Release(control);
+                control = null;
+            }
         }
 
         /// <summary>Discord's sessions on every active playback device. Everything else found is released straight away.</summary>
-        private List<(string id, CoreAudio.ISimpleAudioVolume control)> DiscordSessions()
+        private List<IAppSession> DiscordSessions()
         {
-            var found = new List<(string, CoreAudio.ISimpleAudioVolume)>();
+            var found = new List<IAppSession>();
             CoreAudio.IMMDeviceEnumerator enumerator = null;
             CoreAudio.IMMDeviceCollection devices = null;
             try
@@ -316,8 +439,9 @@ namespace AFVReplay.Audio
                                 session = CoreAudio.Own<CoreAudio.IAudioSessionControl2>(sessionPtr);
                                 if (session == null) continue;
                                 if (session.GetProcessId(out uint pid) != 0 || pid == 0 || !IsDiscord(pid)) continue;
-                                if (session.GetSessionInstanceIdentifier(out string id) != 0 || id == null) continue;
-                                found.Add((id, (CoreAudio.ISimpleAudioVolume)session)); // the same object's volume interface
+                                // The session identifier (unlike the instance identifier) has no process id in it.
+                                if (session.GetSessionIdentifier(out string key) != 0 || key == null) continue;
+                                found.Add(new CoreAudioSession(key, (CoreAudio.ISimpleAudioVolume)session)); // the same object's volume interface
                                 session = null; // kept: handed over above
                             }
                             finally { Release(session); }
@@ -330,6 +454,11 @@ namespace AFVReplay.Audio
                         Release(device);
                     }
                 }
+            }
+            catch
+            {
+                DisposeAll(found);
+                throw;
             }
             finally
             {

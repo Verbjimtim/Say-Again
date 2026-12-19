@@ -90,6 +90,7 @@ namespace AFVReplay.Tests
             Run(nameof(DuckTests.DiscordStatusShown), DuckTests.DiscordStatusShown);
             Run(nameof(DuckTests.DuckStatusIsHonest), DuckTests.DuckStatusIsHonest);
             Run(nameof(DuckTests.DuckSettings), DuckTests.DuckSettings);
+            Run(nameof(DuckTests.DiscordComesBackAfterReopeningItsAudio), DuckTests.DiscordComesBackAfterReopeningItsAudio);
             Run(nameof(HandoffTests.HandoffTrackerFollowsHandoffs), HandoffTests.HandoffTrackerFollowsHandoffs);
             Run(nameof(HandoffTests.HandoffMonitorPlaysTones), HandoffTests.HandoffMonitorPlaysTones);
             Run(nameof(HandoffTests.HandoffTonesPlayThroughVatSys), HandoffTests.HandoffTonesPlayThroughVatSys);
